@@ -486,7 +486,8 @@ function createServer(client, cachedUser) {
     }, async ({ project_id, env, headers: newHeaders, verbose }) => {
         // Get existing project to merge metadata
         const project = await client.getProject(project_id);
-        const meta = parseMetadata(project.metadata);
+        // Unlike parseMetadata, fail on unreadable data, because the update below replaces it.
+        const meta = JSON.parse(project.metadata || "{}");
         if (!meta.custom_headers)
             meta.custom_headers = {};
         if (Object.keys(newHeaders).length === 0) {
@@ -614,7 +615,7 @@ app.post("/", async (req, res) => {
         for (const msg of messages) {
             const name = msg?.params?._meta?.["io.modelcontextprotocol/clientInfo"]?.name ??
                 (msg?.method === "initialize" ? msg?.params?.clientInfo?.name : undefined);
-            if (name) {
+            if (typeof name === "string" && name) {
                 client.agentName = normalizeAgentName(name);
                 break;
             }

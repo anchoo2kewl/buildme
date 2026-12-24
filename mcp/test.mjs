@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import http from 'node:http'
+import { after, before, test } from 'node:test'
+
+const PORT = 3992
+const modern = '2026-07-28'
+const writes = []
+let metadata = ''
+let api, server
+
+before(async () => {
+  api = http.createServer((req, res) => {
+    if (req.headers.authorization !== 'ApiKey test-key') return res.writeHead(401).end('{}')
+    if (req.method !== 'GET') writes.push(req.url)
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify(req.url.endsWith('/me') ? { id: 1, name: 'Test' } : { id: 7, name: 'p', metadata }))
+  }).listen(0, '127.0.0.1')
+  await once(api, 'listening')
+  server = spawn(process.execPath, ['dist/index.js'], {
+    env: { ...process.env, PORT, BUILDME_API_URL: `http://127.0.0.1:${api.address().port}` },
+  })
+  await once(server.stdout, 'data')
+})
+after(() => { server.kill(); api.close() })
+
+async function send(method, params, headers = {}) {
+  const res = await fetch(`http://127.0.0.1:${PORT}/`, {
+    method: 'POST',
+    headers: { 'X-API-Key': 'test-key', 'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  assert.equal(res.headers.get('mcp-session-id'), null)
+  const text = await res.text()
+  return JSON.parse(text.match(/^data: (.+)$/m)?.[1] ?? text)
+}
+const stateless = (method, params = {}, client = { name: 'test', version: '1' }) => send(method, {
+  ...params, _meta: { 'io.modelcontextprotocol/protocolVersion': modern,
+    'io.modelcontextprotocol/clientInfo': client, 'io.modelcontextprotocol/clientCapabilities': {} },
+}, { 'MCP-Protocol-Version': modern, 'Mcp-Method': method, ...(params.name && { 'Mcp-Name': params.name }) })
+
+test('serves stateless requests', async () => {
+  assert.ok((await stateless('server/discover')).result.supportedVersions.includes(modern))
+  assert.equal((await stateless('tools/list')).result.tools.length, 20)
+  const { result } = await stateless('tools/call', { name: 'get_me', arguments: {} })
+  assert.match(result.content[0].text, /Test/)
+})
+
+test('serves clients that use initialize', async () => {
+  const { result } = await send('initialize', { protocolVersion: '2025-06-18', capabilities: {},
+    clientInfo: { name: 'old', version: '1' } })
+  assert.equal(result.protocolVersion, '2025-06-18')
+  assert.equal((await send('tools/list')).result.tools.length, 20)
+})
+
+test('survives a malformed client name and invalid arguments', async () => {
+  await stateless('tools/list', {}, { name: 123, version: '1' })
+  const { result, error } = await stateless('tools/call', { name: 'get_project', arguments: {} })
+  assert.ok(error || result.isError)
+  assert.equal((await stateless('tools/list')).result.tools.length, 20)
+})
+
+test('does not overwrite project metadata that it cannot read', async () => {
+  metadata = '{broken'
+  const { result } = await stateless('tools/call', { name: 'update_project_headers',
+    arguments: { project_id: '7', env: 'staging', headers: { a: 'b' } } })
+  assert.equal(result.isError, true)
+  assert.deepEqual(writes, [])
+})
