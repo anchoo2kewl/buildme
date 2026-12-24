@@ -23,6 +23,15 @@ jobs:
           name: Vet
           command: go vet ./...
 
+  test-mcp:
+    docker:
+      - image: cimg/node:lts
+    steps:
+      - checkout
+      - run:
+          name: Test the MCP server
+          command: cd mcp && npm ci && npm test
+
   build-and-deploy:
     docker:
       - image: cimg/base:current
@@ -160,6 +169,7 @@ workflows:
   build-deploy:
     jobs:
       - test
+      - test-mcp
       - build-and-deploy:
           requires:
             - test
@@ -169,6 +179,7 @@ workflows:
       - build-and-deploy-mcp:
           requires:
             - test
+            - test-mcp
           filters:
             branches:
               only: main

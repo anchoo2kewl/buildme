@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 
 const modern = '2026-07-28'
 const writes = []
+const temp = mkdtempSync(join(tmpdir(), 'buildme-mcp-'))
 let metadata = ''
 let api, server, port
 
@@ -23,12 +27,12 @@ before(async () => {
   port = free.address().port
   await new Promise(done => free.close(done))
   server = spawn(process.execPath, ['dist/index.js'], {
-    env: { ...process.env, PORT: port, BUILDME_API_URL: `http://127.0.0.1:${api.address().port}` },
+    env: { ...process.env, PORT: port, TMPDIR: temp, BUILDME_API_URL: `http://127.0.0.1:${api.address().port}` },
   })
   await Promise.race([once(server.stdout, 'data'),
     once(server, 'exit').then(() => { throw Error('The server stopped') })])
 })
-after(() => { server.kill(); api.close() })
+after(() => { server.kill(); api.close(); rmSync(temp, { recursive: true, force: true }) })
 
 async function send(method, params, headers = {}) {
   const res = await fetch(`http://127.0.0.1:${port}/`, {

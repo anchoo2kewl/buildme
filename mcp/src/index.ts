@@ -33,7 +33,9 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 
 // --- Persistent agent name cache ---
 import { readFileSync, writeFileSync } from "fs";
-const AGENT_CACHE_PATH = "/tmp/buildme-mcp-agents.json";
+import { tmpdir } from "os";
+import { join } from "path";
+const AGENT_CACHE_PATH = join(tmpdir(), "buildme-mcp-agents.json");
 
 function loadAgentCache(): Record<string, string> {
   try {
