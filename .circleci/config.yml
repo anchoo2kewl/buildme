@@ -30,7 +30,7 @@ jobs:
       - checkout
       - run:
           name: Test the MCP server
-          command: cd mcp && npm ci && npm test && git diff --exit-code dist
+          command: cd mcp && npm ci && rm -rf dist && npm test && test -z "$(git status --porcelain dist)"
 
   build-and-deploy:
     docker:

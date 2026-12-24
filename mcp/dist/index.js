@@ -56,6 +56,9 @@ function hashKey(key) {
 function formatResponse(data, verbose = false) {
     return verbose ? JSON.stringify(data, null, 2) : JSON.stringify(data);
 }
+const METADATA = z.looseObject({
+    custom_headers: z.record(z.string(), z.record(z.string(), z.string())).optional(),
+});
 function parseMetadata(raw) {
     if (!raw || raw === "{}")
         return {};
@@ -490,10 +493,12 @@ function createServer(client, cachedUser) {
         // Get existing project to merge metadata
         const project = await client.getProject(project_id);
         // Unlike parseMetadata, fail on unreadable data, because the update below replaces it.
-        const meta = JSON.parse(project.metadata || "{}");
-        for (const value of [meta, meta?.custom_headers ?? {}]) {
-            if (!value || typeof value !== "object" || Array.isArray(value))
-                throw new Error("The project metadata is not readable");
+        let meta;
+        try {
+            meta = METADATA.parse(JSON.parse(project.metadata || "{}"));
+        }
+        catch {
+            throw new Error("The project metadata is not readable"); // the parser's message can contain a saved header
         }
         if (!meta.custom_headers)
             meta.custom_headers = {};

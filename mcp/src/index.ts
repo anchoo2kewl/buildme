@@ -79,6 +79,10 @@ interface ProjectMetadata {
   custom_headers?: Record<string, Record<string, string>>;
 }
 
+const METADATA = z.looseObject({
+  custom_headers: z.record(z.string(), z.record(z.string(), z.string())).optional(),
+});
+
 function parseMetadata(raw?: string): ProjectMetadata {
   if (!raw || raw === "{}") return {};
   try { return JSON.parse(raw); } catch { return {}; }
@@ -626,9 +630,11 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
       // Get existing project to merge metadata
       const project = await client.getProject(project_id);
       // Unlike parseMetadata, fail on unreadable data, because the update below replaces it.
-      const meta: ProjectMetadata = JSON.parse(project.metadata || "{}");
-      for (const value of [meta, meta?.custom_headers ?? {}]) {
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("The project metadata is not readable");
+      let meta: ProjectMetadata;
+      try {
+        meta = METADATA.parse(JSON.parse(project.metadata || "{}"));
+      } catch {
+        throw new Error("The project metadata is not readable"); // the parser's message can contain a saved header
       }
       if (!meta.custom_headers) meta.custom_headers = {};
 
