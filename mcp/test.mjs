@@ -17,7 +17,10 @@ let api, server, port
 before(async () => {
   api = http.createServer((req, res) => {
     if (req.headers.authorization !== 'ApiKey test-key') return res.writeHead(401).end('{}')
-    if (req.method !== 'GET') writes.push(req.url)
+    if (req.method !== 'GET') {
+      let body = ''
+      req.on('data', part => { body += part }).on('end', () => writes.push(JSON.parse(body)))
+    }
     res.setHeader('content-type', 'application/json')
     res.end(JSON.stringify(req.url.endsWith('/me') ? { id: 1, name: 'Test' } : { id: 7, name: 'p', metadata }))
   }).listen(0, '127.0.0.1')
@@ -81,4 +84,18 @@ test('does not overwrite project metadata that it cannot read', async () => {
   assert.match(result.content[0].text, /not readable/)
   }
   assert.deepEqual(writes, [])
+})
+
+test('changes the headers of one environment only', async () => {
+  metadata = '{"mcp_url":"https://mcp.example","custom_headers":{"uat":{"X-Key":"1"},"staging":{"old":"2"}}}'
+  for (const headers of [{ a: 'b' }, {}]) {
+    const { result } = await stateless('tools/call', { name: 'update_project_headers',
+      arguments: { project_id: '7', env: 'staging', headers } })
+    assert.ok(!result.isError)
+  }
+  const saved = writes.splice(0).map(body => JSON.parse(body.metadata))
+  assert.deepEqual(saved, [
+    { mcp_url: 'https://mcp.example', custom_headers: { uat: { 'X-Key': '1' }, staging: { a: 'b' } } },
+    { mcp_url: 'https://mcp.example', custom_headers: { uat: { 'X-Key': '1' } } },
+  ])
 })
