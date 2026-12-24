@@ -2,13 +2,13 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import http from 'node:http'
+import net from 'node:net'
 import { after, before, test } from 'node:test'
 
-const PORT = 3992
 const modern = '2026-07-28'
 const writes = []
 let metadata = ''
-let api, server
+let api, server, port
 
 before(async () => {
   api = http.createServer((req, res) => {
@@ -18,15 +18,20 @@ before(async () => {
     res.end(JSON.stringify(req.url.endsWith('/me') ? { id: 1, name: 'Test' } : { id: 7, name: 'p', metadata }))
   }).listen(0, '127.0.0.1')
   await once(api, 'listening')
+  const free = net.createServer().listen(0, '127.0.0.1')
+  await once(free, 'listening')
+  port = free.address().port
+  await new Promise(done => free.close(done))
   server = spawn(process.execPath, ['dist/index.js'], {
-    env: { ...process.env, PORT, BUILDME_API_URL: `http://127.0.0.1:${api.address().port}` },
+    env: { ...process.env, PORT: port, BUILDME_API_URL: `http://127.0.0.1:${api.address().port}` },
   })
-  await once(server.stdout, 'data')
+  await Promise.race([once(server.stdout, 'data'),
+    once(server, 'exit').then(() => { throw Error('The server stopped') })])
 })
 after(() => { server.kill(); api.close() })
 
 async function send(method, params, headers = {}) {
-  const res = await fetch(`http://127.0.0.1:${PORT}/`, {
+  const res = await fetch(`http://127.0.0.1:${port}/`, {
     method: 'POST',
     headers: { 'X-API-Key': 'test-key', 'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream', ...headers },
@@ -57,6 +62,8 @@ test('serves clients that use initialize', async () => {
 
 test('survives a malformed client name and invalid arguments', async () => {
   await stateless('tools/list', {}, { name: 123, version: '1' })
+  const call = await stateless('tools/call', { name: 'get_project', arguments: { project_id: '7' } }, { name: '工具\n', version: '1' })
+  assert.ok(!call.result.isError)
   const { result, error } = await stateless('tools/call', { name: 'get_project', arguments: {} })
   assert.ok(error || result.isError)
   assert.equal((await stateless('tools/list')).result.tools.length, 20)

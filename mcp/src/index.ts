@@ -18,7 +18,8 @@ const AGENT_NAME_MAP: Record<string, string> = {
 
 function normalizeAgentName(raw: string): string {
   const key = raw.trim().toLowerCase();
-  return AGENT_NAME_MAP[key] ?? raw.trim().slice(0, 100);
+  // The name goes into an HTTP header, which accepts only plain characters.
+  return AGENT_NAME_MAP[key] ?? raw.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 100);
 }
 
 // --- API key validation cache (5-minute TTL) ---

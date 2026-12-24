@@ -29,5 +29,10 @@
   },
   "dependencies": {
     "ignore": "^7.0.5"
+  },
+  "overrides": {
+    "sharp": "^0.35.6",
+    "zod": "^4.6.7",
+    "domutils": "^4.1.2"
   }
 }
