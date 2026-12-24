@@ -74,9 +74,10 @@ test('survives a malformed client name and invalid arguments', async () => {
 })
 
 test('does not overwrite project metadata that it cannot read', async () => {
-  metadata = '{broken'
+  for (metadata of ['{broken', '[]', '{"custom_headers":[]}']) {
   const { result } = await stateless('tools/call', { name: 'update_project_headers',
     arguments: { project_id: '7', env: 'staging', headers: { a: 'b' } } })
   assert.equal(result.isError, true)
+  }
   assert.deepEqual(writes, [])
 })

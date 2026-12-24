@@ -19,7 +19,7 @@ const AGENT_NAME_MAP: Record<string, string> = {
 function normalizeAgentName(raw: string): string {
   const key = raw.trim().toLowerCase();
   // The name goes into an HTTP header, which accepts only plain characters.
-  return AGENT_NAME_MAP[key] ?? raw.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 100);
+  return Object.hasOwn(AGENT_NAME_MAP, key) ? AGENT_NAME_MAP[key] : raw.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 100);
 }
 
 // --- API key validation cache (5-minute TTL) ---
@@ -627,6 +627,9 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
       const project = await client.getProject(project_id);
       // Unlike parseMetadata, fail on unreadable data, because the update below replaces it.
       const meta: ProjectMetadata = JSON.parse(project.metadata || "{}");
+      for (const value of [meta, meta?.custom_headers ?? {}]) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("The project metadata is not readable");
+      }
       if (!meta.custom_headers) meta.custom_headers = {};
 
       if (Object.keys(newHeaders).length === 0) {

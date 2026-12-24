@@ -30,7 +30,7 @@ jobs:
       - checkout
       - run:
           name: Test the MCP server
-          command: cd mcp && npm ci && npm test
+          command: cd mcp && npm ci && npm test && git diff --exit-code dist
 
   build-and-deploy:
     docker:
