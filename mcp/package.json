@@ -1,17 +1,19 @@
 {
   "name": "buildme-mcp-server",
   "version": "1.0.0",
-  "description": "MCP server for BuildMe — exposes build monitoring, drift detection, and project management tools",
+  "description": "MCP server for BuildMe \u2014 exposes build monitoring, drift detection, and project management tools",
   "type": "module",
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
-    "dev": "tsx src/index.ts"
+    "dev": "tsx src/index.ts",
+    "test": "tsc && node --test test.mjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.26.0",
+    "@modelcontextprotocol/node": "^2.1.3",
+    "@modelcontextprotocol/server": "^2.6.0",
     "express": "^4.21.0",
-    "zod": "^3.23.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",

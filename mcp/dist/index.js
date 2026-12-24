@@ -1,6 +1,6 @@
 import express from "express";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { BuildMeClient } from "./api.js";
 const BUILDME_API_URL = process.env.BUILDME_API_URL || "https://build.biswas.me";
@@ -15,13 +15,16 @@ const AGENT_NAME_MAP = {
 };
 function normalizeAgentName(raw) {
     const key = raw.trim().toLowerCase();
-    return AGENT_NAME_MAP[key] ?? raw.trim().slice(0, 100);
+    // The name goes into an HTTP header, which accepts only plain characters.
+    return Object.hasOwn(AGENT_NAME_MAP, key) ? AGENT_NAME_MAP[key] : raw.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 100);
 }
 const apiKeyCache = new Map();
 const CACHE_TTL_MS = 5 * 60 * 1000;
 // --- Persistent agent name cache ---
 import { readFileSync, writeFileSync } from "fs";
-const AGENT_CACHE_PATH = "/tmp/buildme-mcp-agents.json";
+import { tmpdir } from "os";
+import { join } from "path";
+const AGENT_CACHE_PATH = join(tmpdir(), "buildme-mcp-agents.json");
 function loadAgentCache() {
     try {
         return JSON.parse(readFileSync(AGENT_CACHE_PATH, "utf-8"));
@@ -53,6 +56,9 @@ function hashKey(key) {
 function formatResponse(data, verbose = false) {
     return verbose ? JSON.stringify(data, null, 2) : JSON.stringify(data);
 }
+const METADATA = z.looseObject({
+    custom_headers: z.record(z.string(), z.record(z.string(), z.string())).optional(),
+});
 function parseMetadata(raw) {
     if (!raw || raw === "{}")
         return {};
@@ -74,6 +80,7 @@ function minimizeDashboardEntry(entry) {
             status: b.status,
             commit_sha: b.commit_sha?.substring(0, 7),
             duration_ms: b.duration_ms,
+            started_at: b.started_at,
             finished_at: b.finished_at,
         })),
     };
@@ -98,6 +105,9 @@ function minimizeDrift(d) {
         env: d.env,
         deployed_sha: d.deployed_sha?.substring(0, 7),
         health: d.health,
+        head_sha: d.branch_head_sha?.substring(0, 7),
+        is_drifted: d.is_drifted,
+        commits_behind: d.commits_behind,
     };
 }
 /**
@@ -109,36 +119,160 @@ function createServer(client, cachedUser) {
         version: "1.0.0",
     });
     // --- get_me ---
-    server.tool("get_me", "Get current authenticated user info", { verbose: z.boolean().optional().describe("Return full details (default: false)") }, async ({ verbose }) => {
+    server.registerTool("get_me", {
+        description: "Get current authenticated user info",
+        inputSchema: z.object({ verbose: z.boolean().optional().describe("Return full details (default: false)") }),
+    }, async ({ verbose }) => {
         const user = cachedUser ?? (await client.getMe());
         return { content: [{ type: "text", text: formatResponse(user, verbose) }] };
     });
     // --- get_dashboard ---
-    server.tool("get_dashboard", "All projects + latest builds per env (staging/uat/prod)", {
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("get_dashboard", {
+        description: "All projects + latest builds per env (staging/uat/prod)",
+        inputSchema: z.object({
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ verbose }) => {
         const data = await client.getDashboard();
         const result = verbose ? data : data.map(minimizeDashboardEntry);
         return { content: [{ type: "text", text: formatResponse(result, verbose) }] };
     });
     // --- get_drift ---
-    server.tool("get_drift", "Drift: deployed vs built versions + health per env", {
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("get_drift", {
+        description: "Drift: deployed vs built versions + health per env",
+        inputSchema: z.object({
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ verbose }) => {
         const data = await client.getDrift();
         const result = verbose ? data : data.map(minimizeDrift);
         return { content: [{ type: "text", text: formatResponse(result, verbose) }] };
     });
+    // --- get_fleet_status ---
+    server.registerTool("get_fleet_status", {
+        description: "Unified fleet view: project × env with build status, health, HEAD vs deployed SHA, drift, and timing. Combines dashboard + drift into a single table.",
+        inputSchema: z.object({
+            project_id: z.string().optional().describe("Filter to a single project ID"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
+    }, async ({ project_id, verbose }) => {
+        const [dashboard, drift] = await Promise.all([
+            client.getDashboard(),
+            client.getDrift(),
+        ]);
+        // Branch→env mapping
+        const branchEnvMap = {
+            main: "staging",
+            uat: "uat",
+            production: "production",
+        };
+        // Index drift by project_id+env
+        const driftMap = new Map();
+        for (const d of drift) {
+            driftMap.set(`${d.project_id}:${d.env}`, d);
+        }
+        const rows = [];
+        for (const entry of dashboard) {
+            if (project_id && String(entry.project.id) !== project_id)
+                continue;
+            for (const build of entry.builds) {
+                const env = branchEnvMap[build.branch] || build.branch;
+                const driftEntry = driftMap.get(`${entry.project.id}:${env}`);
+                // Health
+                let health = "—";
+                if (driftEntry) {
+                    health = driftEntry.health === 200 ? "200 OK" : `${driftEntry.health}`;
+                }
+                // HEAD + Deployed
+                const head = driftEntry?.branch_head_sha?.substring(0, 7) || build.commit_sha?.substring(0, 7) || "—";
+                const deployed = driftEntry?.deployed_sha?.substring(0, 7) || "—";
+                // Drift
+                let driftStr = "in sync";
+                if (driftEntry?.is_drifted) {
+                    driftStr = driftEntry.commits_behind > 0
+                        ? `behind (${driftEntry.commits_behind})`
+                        : "drifted";
+                }
+                // Started
+                let started = "—";
+                if (build.started_at) {
+                    const d = new Date(build.started_at);
+                    started = `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")} UTC`;
+                }
+                // Elapsed
+                let elapsed = "—";
+                if (build.status === "running" || build.status === "queued") {
+                    if (build.started_at) {
+                        const ms = Date.now() - new Date(build.started_at).getTime();
+                        const mins = Math.round(ms / 60000);
+                        elapsed = mins < 1 ? "<1m" : `~${mins}m`;
+                    }
+                }
+                else if (build.duration_ms != null) {
+                    const secs = Math.round(build.duration_ms / 1000);
+                    if (secs < 60)
+                        elapsed = `${secs}s`;
+                    else if (secs < 3600)
+                        elapsed = `${Math.round(secs / 60)}m`;
+                    else
+                        elapsed = `${Math.round(secs / 3600)}h`;
+                }
+                rows.push({
+                    project: entry.project.name,
+                    project_id: entry.project.id,
+                    env,
+                    build: build.status,
+                    build_id: build.id,
+                    health,
+                    head,
+                    deployed,
+                    drift: driftStr,
+                    started,
+                    elapsed,
+                });
+                // Remove from driftMap to track envs without builds
+                driftMap.delete(`${entry.project.id}:${env}`);
+            }
+            // Add drift-only envs (have deployment but no build record for that branch)
+            for (const [key, d] of driftMap) {
+                if (d.project_id !== entry.project.id)
+                    continue;
+                if (project_id && String(d.project_id) !== project_id)
+                    continue;
+                rows.push({
+                    project: entry.project.name,
+                    project_id: d.project_id,
+                    env: d.env,
+                    build: "—",
+                    build_id: null,
+                    health: d.health === 200 ? "200 OK" : `${d.health}`,
+                    head: d.branch_head_sha?.substring(0, 7) || "—",
+                    deployed: d.deployed_sha?.substring(0, 7) || "—",
+                    drift: d.is_drifted ? (d.commits_behind > 0 ? `behind (${d.commits_behind})` : "drifted") : "in sync",
+                    started: "—",
+                    elapsed: "—",
+                });
+            }
+        }
+        const result = verbose ? { rows, _raw: { dashboard, drift } } : rows;
+        return { content: [{ type: "text", text: formatResponse(result, verbose) }] };
+    });
     // --- sync_all ---
-    server.tool("sync_all", "Trigger sync for all projects, returns results", {
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("sync_all", {
+        description: "Trigger sync for all projects, returns results",
+        inputSchema: z.object({
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ verbose }) => {
         const data = await client.syncAll();
         return { content: [{ type: "text", text: formatResponse(data, verbose) }] };
     });
     // --- list_projects ---
-    server.tool("list_projects", "List user's projects with environment URLs and MCP info", {
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("list_projects", {
+        description: "List user's projects with environment URLs and MCP info",
+        inputSchema: z.object({
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ verbose }) => {
         const projects = await client.listProjects();
         const data = verbose
@@ -157,20 +291,26 @@ function createServer(client, cachedUser) {
         return { content: [{ type: "text", text: formatResponse(data, verbose) }] };
     });
     // --- get_project ---
-    server.tool("get_project", "Project details by ID", {
-        project_id: z.string().describe("Project ID"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("get_project", {
+        description: "Project details by ID",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, verbose }) => {
         const project = await client.getProject(project_id);
         return { content: [{ type: "text", text: formatResponse(project, verbose) }] };
     });
     // --- list_builds ---
-    server.tool("list_builds", "Builds for a project", {
-        project_id: z.string().describe("Project ID"),
-        branch: z.string().optional().describe("Filter by branch"),
-        status: z.string().optional().describe("Filter by status"),
-        page: z.number().optional().describe("Page number"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("list_builds", {
+        description: "Builds for a project",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            branch: z.string().optional().describe("Filter by branch"),
+            status: z.string().optional().describe("Filter by status"),
+            page: z.number().optional().describe("Page number"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, branch, status, page, verbose }) => {
         const result = await client.listBuilds(project_id, { branch, status, page });
         const data = verbose
@@ -179,53 +319,71 @@ function createServer(client, cachedUser) {
         return { content: [{ type: "text", text: formatResponse(data, verbose) }] };
     });
     // --- get_build ---
-    server.tool("get_build", "Build detail with jobs", {
-        project_id: z.string().describe("Project ID"),
-        build_id: z.string().describe("Build ID"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("get_build", {
+        description: "Build detail with jobs",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            build_id: z.string().describe("Build ID"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, build_id, verbose }) => {
         const build = await client.getBuild(project_id, build_id);
         return { content: [{ type: "text", text: formatResponse(build, verbose) }] };
     });
     // --- sync_project ---
-    server.tool("sync_project", "Trigger sync for one project", {
-        project_id: z.string().describe("Project ID"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("sync_project", {
+        description: "Trigger sync for one project",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, verbose }) => {
         const data = await client.syncProject(project_id);
         return { content: [{ type: "text", text: formatResponse(data, verbose) }] };
     });
     // --- retrigger_build ---
-    server.tool("retrigger_build", "Retrigger a build on CI (re-runs the same commit)", {
-        project_id: z.string().describe("Project ID"),
-        build_id: z.string().describe("Build ID"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("retrigger_build", {
+        description: "Retrigger a build on CI (re-runs the same commit)",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            build_id: z.string().describe("Build ID"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, build_id, verbose }) => {
         const data = await client.retriggerBuild(project_id, build_id);
         return { content: [{ type: "text", text: formatResponse(data, verbose) }] };
     });
     // --- restart_build (alias for retrigger) ---
-    server.tool("restart_build", "Restart a build (alias for retrigger_build)", {
-        project_id: z.string().describe("Project ID"),
-        build_id: z.string().describe("Build ID"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("restart_build", {
+        description: "Restart a build (alias for retrigger_build)",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            build_id: z.string().describe("Build ID"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, build_id, verbose }) => {
         const data = await client.retriggerBuild(project_id, build_id);
         return { content: [{ type: "text", text: formatResponse(data, verbose) }] };
     });
     // --- cancel_build ---
-    server.tool("cancel_build", "Cancel a running/queued build on CI", {
-        project_id: z.string().describe("Project ID"),
-        build_id: z.string().describe("Build ID"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("cancel_build", {
+        description: "Cancel a running/queued build on CI",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            build_id: z.string().describe("Build ID"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, build_id, verbose }) => {
         const data = await client.cancelBuild(project_id, build_id);
         return { content: [{ type: "text", text: formatResponse(data, verbose) }] };
     });
     // --- watch_builds ---
-    server.tool("watch_builds", "Get active (running/queued) builds across all or one project. Returns adaptive poll_interval_seconds: 30s when builds are active, 300s when idle. Call this repeatedly to monitor build progress.", {
-        project_id: z.string().optional().describe("Project ID (omit for all projects)"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("watch_builds", {
+        description: "Get active (running/queued) builds across all or one project. Returns adaptive poll_interval_seconds: 30s when builds are active, 300s when idle. Call this repeatedly to monitor build progress.",
+        inputSchema: z.object({
+            project_id: z.string().optional().describe("Project ID (omit for all projects)"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, verbose }) => {
         let activeBuilds = [];
         if (project_id) {
@@ -260,23 +418,119 @@ function createServer(client, cachedUser) {
         return { content: [{ type: "text", text: formatResponse(result, verbose) }] };
     });
     // --- get_version ---
-    server.tool("get_version", "BuildMe server version/commit/build_time", {
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("get_version", {
+        description: "BuildMe server version/commit/build_time",
+        inputSchema: z.object({
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ verbose }) => {
         const version = await client.getVersion();
         return { content: [{ type: "text", text: formatResponse(version, verbose) }] };
     });
     // --- health_check ---
-    server.tool("health_check", "Server health status", {
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("health_check", {
+        description: "Server health status",
+        inputSchema: z.object({
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ verbose }) => {
         const health = await client.healthCheck();
         return { content: [{ type: "text", text: formatResponse(health, verbose) }] };
     });
+    // --- get_version_overview ---
+    server.registerTool("get_version_overview", {
+        description: "Latest version/health/resources for all projects and environments (from cached snapshots)",
+        inputSchema: z.object({
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
+    }, async ({ verbose }) => {
+        const data = await client.getVersionOverview();
+        const result = verbose
+            ? data
+            : data.map((e) => ({
+                project: e.project_name,
+                env: e.env,
+                sha: e.deployed_sha?.substring(0, 7),
+                health: e.health_status,
+                response_ms: e.response_time_ms,
+                checked_at: e.checked_at,
+            }));
+        return { content: [{ type: "text", text: formatResponse(result, verbose) }] };
+    });
+    // --- get_version_history ---
+    server.registerTool("get_version_history", {
+        description: "Historical version snapshots for a project+environment",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            env: z.string().optional().describe("Environment: staging, uat, production (default: production)"),
+            limit: z.number().optional().describe("Max results (default: 50)"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
+    }, async ({ project_id, env, limit, verbose }) => {
+        const data = await client.getVersionSnapshots(project_id, { env, limit });
+        const result = verbose
+            ? data
+            : data.map((s) => ({
+                sha: s.deployed_sha?.substring(0, 7),
+                health: s.health_status,
+                response_ms: s.response_time_ms,
+                at: s.created_at,
+            }));
+        return { content: [{ type: "text", text: formatResponse(result, verbose) }] };
+    });
+    // --- update_project_headers ---
+    server.registerTool("update_project_headers", {
+        description: "Set custom HTTP headers per project per environment (e.g., Cloudflare Access tokens)",
+        inputSchema: z.object({
+            project_id: z.string().describe("Project ID"),
+            env: z.enum(["staging", "uat", "production"]).describe("Environment"),
+            headers: z
+                .record(z.string(), z.string())
+                .describe("Header key-value pairs to set. Pass empty object to clear."),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
+    }, async ({ project_id, env, headers: newHeaders, verbose }) => {
+        // Get existing project to merge metadata
+        const project = await client.getProject(project_id);
+        // Unlike parseMetadata, fail on unreadable data, because the update below replaces it.
+        let meta;
+        try {
+            meta = METADATA.parse(JSON.parse(project.metadata || "{}"));
+        }
+        catch {
+            throw new Error("The project metadata is not readable"); // the parser's message can contain a saved header
+        }
+        if (!meta.custom_headers)
+            meta.custom_headers = {};
+        if (Object.keys(newHeaders).length === 0) {
+            delete meta.custom_headers[env];
+        }
+        else {
+            meta.custom_headers[env] = newHeaders;
+        }
+        // Clean up empty custom_headers
+        if (Object.keys(meta.custom_headers).length === 0) {
+            delete meta.custom_headers;
+        }
+        const updated = await client.updateProject(project_id, {
+            metadata: JSON.stringify(meta),
+        });
+        return {
+            content: [
+                {
+                    type: "text",
+                    text: formatResponse({ message: `Headers updated for ${env}`, project_id: updated.id }, verbose),
+                },
+            ],
+        };
+    });
     // --- get_build_stats ---
-    server.tool("get_build_stats", "Aggregate: success rate, avg duration, recent failures", {
-        project_id: z.string().optional().describe("Project ID (omit for all projects)"),
-        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+    server.registerTool("get_build_stats", {
+        description: "Aggregate: success rate, avg duration, recent failures",
+        inputSchema: z.object({
+            project_id: z.string().optional().describe("Project ID (omit for all projects)"),
+            verbose: z.boolean().optional().describe("Return full details (default: false)"),
+        }),
     }, async ({ project_id, verbose }) => {
         // Compute stats from dashboard or build list data
         if (project_id) {
@@ -371,8 +625,10 @@ app.post("/", async (req, res) => {
     if (!client.agentName) {
         const messages = Array.isArray(req.body) ? req.body : [req.body];
         for (const msg of messages) {
-            if (msg?.method === "initialize" && msg?.params?.clientInfo?.name) {
-                client.agentName = normalizeAgentName(msg.params.clientInfo.name);
+            const name = msg?.params?._meta?.["io.modelcontextprotocol/clientInfo"]?.name ??
+                (msg?.method === "initialize" ? msg?.params?.clientInfo?.name : undefined);
+            if (typeof name === "string" && name) {
+                client.agentName = normalizeAgentName(name);
                 break;
             }
         }
@@ -403,12 +659,8 @@ app.post("/", async (req, res) => {
             entry.agentName = client.agentName;
         saveAgentName(keyHash, client.agentName);
     }
-    const server = createServer(client, cachedUser);
-    const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-    });
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
+    const handler = toNodeHandler(createMcpHandler(() => createServer(client, cachedUser)));
+    await handler(req, res, req.body);
 });
 app.get("/", (_req, res) => {
     res.status(405).json({ error: "Method not allowed — stateless server, use POST" });

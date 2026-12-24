@@ -1,4 +1,5 @@
-FROM node:22-alpine
+FROM node:24-alpine
+RUN apk --no-cache upgrade
 
 ARG VERSION=dev
 ARG COMMIT=unknown
@@ -10,7 +11,8 @@ ENV BUILDME_MCP_BUILD_TIME=$BUILD_TIME
 
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+# The server does not need npm, and its own packages have open vulnerabilities.
+RUN npm ci --omit=dev && rm -rf /usr/local/lib/node_modules/npm /root/.npm
 COPY dist/ dist/
 
 EXPOSE 3001

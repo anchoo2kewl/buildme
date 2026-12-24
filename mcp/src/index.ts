@@ -1,6 +1,6 @@
 import express from "express";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { BuildMeClient, User, DashboardEntry, Build, DriftEntry, VersionOverviewEntry } from "./api.js";
 
@@ -18,7 +18,8 @@ const AGENT_NAME_MAP: Record<string, string> = {
 
 function normalizeAgentName(raw: string): string {
   const key = raw.trim().toLowerCase();
-  return AGENT_NAME_MAP[key] ?? raw.trim().slice(0, 100);
+  // The name goes into an HTTP header, which accepts only plain characters.
+  return Object.hasOwn(AGENT_NAME_MAP, key) ? AGENT_NAME_MAP[key] : raw.replace(/[^\x20-\x7e]/g, "").trim().slice(0, 100);
 }
 
 // --- API key validation cache (5-minute TTL) ---
@@ -32,7 +33,9 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 
 // --- Persistent agent name cache ---
 import { readFileSync, writeFileSync } from "fs";
-const AGENT_CACHE_PATH = "/tmp/buildme-mcp-agents.json";
+import { tmpdir } from "os";
+import { join } from "path";
+const AGENT_CACHE_PATH = join(tmpdir(), "buildme-mcp-agents.json");
 
 function loadAgentCache(): Record<string, string> {
   try {
@@ -75,6 +78,10 @@ interface ProjectMetadata {
   mcp_url?: string;
   custom_headers?: Record<string, Record<string, string>>;
 }
+
+const METADATA = z.looseObject({
+  custom_headers: z.record(z.string(), z.record(z.string(), z.string())).optional(),
+});
 
 function parseMetadata(raw?: string): ProjectMetadata {
   if (!raw || raw === "{}") return {};
@@ -136,10 +143,12 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   });
 
   // --- get_me ---
-  server.tool(
+  server.registerTool(
     "get_me",
-    "Get current authenticated user info",
-    { verbose: z.boolean().optional().describe("Return full details (default: false)") },
+    {
+      description: "Get current authenticated user info",
+      inputSchema: z.object({ verbose: z.boolean().optional().describe("Return full details (default: false)") }),
+    },
     async ({ verbose }) => {
       const user = cachedUser ?? (await client.getMe());
       return { content: [{ type: "text" as const, text: formatResponse(user, verbose) }] };
@@ -147,11 +156,13 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_dashboard ---
-  server.tool(
+  server.registerTool(
     "get_dashboard",
-    "All projects + latest builds per env (staging/uat/prod)",
     {
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "All projects + latest builds per env (staging/uat/prod)",
+      inputSchema: z.object({
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ verbose }) => {
       const data = await client.getDashboard();
@@ -161,11 +172,13 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_drift ---
-  server.tool(
+  server.registerTool(
     "get_drift",
-    "Drift: deployed vs built versions + health per env",
     {
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Drift: deployed vs built versions + health per env",
+      inputSchema: z.object({
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ verbose }) => {
       const data = await client.getDrift();
@@ -175,12 +188,14 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_fleet_status ---
-  server.tool(
+  server.registerTool(
     "get_fleet_status",
-    "Unified fleet view: project × env with build status, health, HEAD vs deployed SHA, drift, and timing. Combines dashboard + drift into a single table.",
     {
-      project_id: z.string().optional().describe("Filter to a single project ID"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Unified fleet view: project × env with build status, health, HEAD vs deployed SHA, drift, and timing. Combines dashboard + drift into a single table.",
+      inputSchema: z.object({
+        project_id: z.string().optional().describe("Filter to a single project ID"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, verbose }) => {
       const [dashboard, drift] = await Promise.all([
@@ -309,11 +324,13 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- sync_all ---
-  server.tool(
+  server.registerTool(
     "sync_all",
-    "Trigger sync for all projects, returns results",
     {
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Trigger sync for all projects, returns results",
+      inputSchema: z.object({
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ verbose }) => {
       const data = await client.syncAll();
@@ -322,11 +339,13 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- list_projects ---
-  server.tool(
+  server.registerTool(
     "list_projects",
-    "List user's projects with environment URLs and MCP info",
     {
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "List user's projects with environment URLs and MCP info",
+      inputSchema: z.object({
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ verbose }) => {
       const projects = await client.listProjects();
@@ -345,12 +364,14 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_project ---
-  server.tool(
+  server.registerTool(
     "get_project",
-    "Project details by ID",
     {
-      project_id: z.string().describe("Project ID"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Project details by ID",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, verbose }) => {
       const project = await client.getProject(project_id);
@@ -359,15 +380,17 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- list_builds ---
-  server.tool(
+  server.registerTool(
     "list_builds",
-    "Builds for a project",
     {
-      project_id: z.string().describe("Project ID"),
-      branch: z.string().optional().describe("Filter by branch"),
-      status: z.string().optional().describe("Filter by status"),
-      page: z.number().optional().describe("Page number"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Builds for a project",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        branch: z.string().optional().describe("Filter by branch"),
+        status: z.string().optional().describe("Filter by status"),
+        page: z.number().optional().describe("Page number"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, branch, status, page, verbose }) => {
       const result = await client.listBuilds(project_id, { branch, status, page });
@@ -379,13 +402,15 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_build ---
-  server.tool(
+  server.registerTool(
     "get_build",
-    "Build detail with jobs",
     {
-      project_id: z.string().describe("Project ID"),
-      build_id: z.string().describe("Build ID"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Build detail with jobs",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        build_id: z.string().describe("Build ID"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, build_id, verbose }) => {
       const build = await client.getBuild(project_id, build_id);
@@ -394,12 +419,14 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- sync_project ---
-  server.tool(
+  server.registerTool(
     "sync_project",
-    "Trigger sync for one project",
     {
-      project_id: z.string().describe("Project ID"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Trigger sync for one project",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, verbose }) => {
       const data = await client.syncProject(project_id);
@@ -408,13 +435,15 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- retrigger_build ---
-  server.tool(
+  server.registerTool(
     "retrigger_build",
-    "Retrigger a build on CI (re-runs the same commit)",
     {
-      project_id: z.string().describe("Project ID"),
-      build_id: z.string().describe("Build ID"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Retrigger a build on CI (re-runs the same commit)",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        build_id: z.string().describe("Build ID"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, build_id, verbose }) => {
       const data = await client.retriggerBuild(project_id, build_id);
@@ -423,13 +452,15 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- restart_build (alias for retrigger) ---
-  server.tool(
+  server.registerTool(
     "restart_build",
-    "Restart a build (alias for retrigger_build)",
     {
-      project_id: z.string().describe("Project ID"),
-      build_id: z.string().describe("Build ID"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Restart a build (alias for retrigger_build)",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        build_id: z.string().describe("Build ID"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, build_id, verbose }) => {
       const data = await client.retriggerBuild(project_id, build_id);
@@ -438,13 +469,15 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- cancel_build ---
-  server.tool(
+  server.registerTool(
     "cancel_build",
-    "Cancel a running/queued build on CI",
     {
-      project_id: z.string().describe("Project ID"),
-      build_id: z.string().describe("Build ID"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Cancel a running/queued build on CI",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        build_id: z.string().describe("Build ID"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, build_id, verbose }) => {
       const data = await client.cancelBuild(project_id, build_id);
@@ -453,12 +486,14 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- watch_builds ---
-  server.tool(
+  server.registerTool(
     "watch_builds",
-    "Get active (running/queued) builds across all or one project. Returns adaptive poll_interval_seconds: 30s when builds are active, 300s when idle. Call this repeatedly to monitor build progress.",
     {
-      project_id: z.string().optional().describe("Project ID (omit for all projects)"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Get active (running/queued) builds across all or one project. Returns adaptive poll_interval_seconds: 30s when builds are active, 300s when idle. Call this repeatedly to monitor build progress.",
+      inputSchema: z.object({
+        project_id: z.string().optional().describe("Project ID (omit for all projects)"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, verbose }) => {
       let activeBuilds: Array<ReturnType<typeof minimizeBuild> & { project_id: number; project_name?: string }> = [];
@@ -497,11 +532,13 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_version ---
-  server.tool(
+  server.registerTool(
     "get_version",
-    "BuildMe server version/commit/build_time",
     {
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "BuildMe server version/commit/build_time",
+      inputSchema: z.object({
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ verbose }) => {
       const version = await client.getVersion();
@@ -510,11 +547,13 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- health_check ---
-  server.tool(
+  server.registerTool(
     "health_check",
-    "Server health status",
     {
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Server health status",
+      inputSchema: z.object({
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ verbose }) => {
       const health = await client.healthCheck();
@@ -523,11 +562,13 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_version_overview ---
-  server.tool(
+  server.registerTool(
     "get_version_overview",
-    "Latest version/health/resources for all projects and environments (from cached snapshots)",
     {
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Latest version/health/resources for all projects and environments (from cached snapshots)",
+      inputSchema: z.object({
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ verbose }) => {
       const data = await client.getVersionOverview();
@@ -546,14 +587,16 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_version_history ---
-  server.tool(
+  server.registerTool(
     "get_version_history",
-    "Historical version snapshots for a project+environment",
     {
-      project_id: z.string().describe("Project ID"),
-      env: z.string().optional().describe("Environment: staging, uat, production (default: production)"),
-      limit: z.number().optional().describe("Max results (default: 50)"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Historical version snapshots for a project+environment",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        env: z.string().optional().describe("Environment: staging, uat, production (default: production)"),
+        limit: z.number().optional().describe("Max results (default: 50)"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, env, limit, verbose }) => {
       const data = await client.getVersionSnapshots(project_id, { env, limit });
@@ -570,21 +613,29 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- update_project_headers ---
-  server.tool(
+  server.registerTool(
     "update_project_headers",
-    "Set custom HTTP headers per project per environment (e.g., Cloudflare Access tokens)",
     {
-      project_id: z.string().describe("Project ID"),
-      env: z.enum(["staging", "uat", "production"]).describe("Environment"),
-      headers: z
-        .record(z.string())
-        .describe("Header key-value pairs to set. Pass empty object to clear."),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Set custom HTTP headers per project per environment (e.g., Cloudflare Access tokens)",
+      inputSchema: z.object({
+        project_id: z.string().describe("Project ID"),
+        env: z.enum(["staging", "uat", "production"]).describe("Environment"),
+        headers: z
+          .record(z.string(), z.string())
+          .describe("Header key-value pairs to set. Pass empty object to clear."),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, env, headers: newHeaders, verbose }) => {
       // Get existing project to merge metadata
       const project = await client.getProject(project_id);
-      const meta = parseMetadata(project.metadata);
+      // Unlike parseMetadata, fail on unreadable data, because the update below replaces it.
+      let meta: ProjectMetadata;
+      try {
+        meta = METADATA.parse(JSON.parse(project.metadata || "{}"));
+      } catch {
+        throw new Error("The project metadata is not readable"); // the parser's message can contain a saved header
+      }
       if (!meta.custom_headers) meta.custom_headers = {};
 
       if (Object.keys(newHeaders).length === 0) {
@@ -617,12 +668,14 @@ function createServer(client: BuildMeClient, cachedUser?: User): McpServer {
   );
 
   // --- get_build_stats ---
-  server.tool(
+  server.registerTool(
     "get_build_stats",
-    "Aggregate: success rate, avg duration, recent failures",
     {
-      project_id: z.string().optional().describe("Project ID (omit for all projects)"),
-      verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      description: "Aggregate: success rate, avg duration, recent failures",
+      inputSchema: z.object({
+        project_id: z.string().optional().describe("Project ID (omit for all projects)"),
+        verbose: z.boolean().optional().describe("Return full details (default: false)"),
+      }),
     },
     async ({ project_id, verbose }) => {
       // Compute stats from dashboard or build list data
@@ -724,8 +777,11 @@ app.post("/", async (req, res) => {
   if (!client.agentName) {
     const messages = Array.isArray(req.body) ? req.body : [req.body];
     for (const msg of messages) {
-      if (msg?.method === "initialize" && msg?.params?.clientInfo?.name) {
-        client.agentName = normalizeAgentName(msg.params.clientInfo.name);
+      const name =
+        msg?.params?._meta?.["io.modelcontextprotocol/clientInfo"]?.name ??
+        (msg?.method === "initialize" ? msg?.params?.clientInfo?.name : undefined);
+      if (typeof name === "string" && name) {
+        client.agentName = normalizeAgentName(name);
         break;
       }
     }
@@ -758,13 +814,8 @@ app.post("/", async (req, res) => {
     saveAgentName(keyHash, client.agentName);
   }
 
-  const server = createServer(client, cachedUser);
-
-  const transport = new StreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-  });
-  await server.connect(transport);
-  await transport.handleRequest(req, res, req.body);
+  const handler = toNodeHandler(createMcpHandler(() => createServer(client, cachedUser)));
+  await handler(req, res, req.body);
 });
 
 app.get("/", (_req, res) => {

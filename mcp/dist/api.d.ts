@@ -63,7 +63,9 @@ export interface DriftEntry {
     deployed_sha: string;
     health: number;
     response_time_ms: number;
+    branch_head_sha: string;
     is_drifted: boolean;
+    commits_behind: number;
 }
 export interface User {
     id: number;
@@ -71,6 +73,26 @@ export interface User {
     display_name: string;
     is_super_admin: boolean;
     [key: string]: unknown;
+}
+export interface VersionOverviewEntry {
+    project_id: number;
+    project_name: string;
+    env: string;
+    version_info: Record<string, unknown> | null;
+    deployed_sha: string;
+    health_status: number;
+    response_time_ms: number;
+    checked_at: string;
+}
+export interface VersionSnapshot {
+    id: number;
+    project_id: number;
+    env: string;
+    version_info: string;
+    deployed_sha: string;
+    health_status: number;
+    response_time_ms: number;
+    created_at: string;
 }
 export declare class BuildMeClient {
     private baseURL;
@@ -107,5 +129,11 @@ export declare class BuildMeClient {
     healthCheck(): Promise<{
         status: string;
     }>;
+    getVersionOverview(): Promise<VersionOverviewEntry[]>;
+    getVersionSnapshots(projectId: string, params?: {
+        env?: string;
+        limit?: number;
+    }): Promise<VersionSnapshot[]>;
+    updateProject(projectId: string, data: Record<string, unknown>): Promise<Project>;
 }
 //# sourceMappingURL=api.d.ts.map

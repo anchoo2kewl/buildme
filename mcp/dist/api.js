@@ -51,7 +51,9 @@ export class BuildMeClient {
                         deployed_sha: es.deployed_sha,
                         health: es.health_status,
                         response_time_ms: es.response_time_ms,
+                        branch_head_sha: es.branch_head_sha || "",
                         is_drifted: es.is_drifted,
+                        commits_behind: es.commits_behind || 0,
                     });
                 }
             }
@@ -99,6 +101,21 @@ export class BuildMeClient {
     }
     async healthCheck() {
         return this.request("/health");
+    }
+    async getVersionOverview() {
+        return this.request("/api/version-overview");
+    }
+    async getVersionSnapshots(projectId, params) {
+        const qs = new URLSearchParams();
+        if (params?.env)
+            qs.set("env", params.env);
+        if (params?.limit)
+            qs.set("limit", String(params.limit));
+        const suffix = qs.toString() ? `?${qs}` : "";
+        return this.request(`/api/projects/${encodeURIComponent(projectId)}/version-snapshots${suffix}`);
+    }
+    async updateProject(projectId, data) {
+        return this.request(`/api/projects/${encodeURIComponent(projectId)}`, { method: "PUT", body: JSON.stringify(data) });
     }
 }
 //# sourceMappingURL=api.js.map

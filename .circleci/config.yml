@@ -3,7 +3,7 @@ version: 2.1
 jobs:
   test:
     docker:
-      - image: cimg/go:1.24
+      - image: cimg/go:1.26
     steps:
       - checkout
       - restore_cache:
@@ -22,6 +22,15 @@ jobs:
       - run:
           name: Vet
           command: go vet ./...
+
+  test-mcp:
+    docker:
+      - image: cimg/node:lts
+    steps:
+      - checkout
+      - run:
+          name: Test the MCP server
+          command: cd mcp && npm ci && rm -rf dist && npm test && test -z "$(git status --porcelain dist)"
 
   build-and-deploy:
     docker:
@@ -160,6 +169,7 @@ workflows:
   build-deploy:
     jobs:
       - test
+      - test-mcp
       - build-and-deploy:
           requires:
             - test
@@ -169,6 +179,7 @@ workflows:
       - build-and-deploy-mcp:
           requires:
             - test
+            - test-mcp
           filters:
             branches:
               only: main
