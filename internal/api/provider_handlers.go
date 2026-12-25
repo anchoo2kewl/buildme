@@ -85,6 +85,24 @@ func (h *ProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 	jsonResp(w, http.StatusCreated, p)
 }
 
+// InProject refuses a provider that belongs to a different project than the one in the address.
+func (h *ProviderHandler) InProject(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		projectID := ProjectIDFromCtx(r.Context())
+		id, _ := strconv.ParseInt(chi.URLParam(r, "providerId"), 10, 64)
+		found, err := h.store.GetCIProviderByID(r.Context(), id)
+		if err != nil {
+			jsonError(w, "failed to read provider", http.StatusInternalServerError)
+			return
+		}
+		if found == nil || found.ProjectID != projectID {
+			jsonError(w, "provider not found", http.StatusNotFound)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h *ProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(chi.URLParam(r, "providerId"), 10, 64)
 	p, err := h.store.GetCIProviderByID(r.Context(), id)
