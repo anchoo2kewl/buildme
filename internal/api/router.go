@@ -167,9 +167,9 @@ func NewRouter(s store.Store, cfg *config.Config, hub *ws.Hub, registry *provide
 
 			// Builds (viewer+)
 			r.Get("/builds", buildH.List)
-			r.Get("/builds/{buildId}", buildH.Get)
-			r.Post("/builds/{buildId}/retrigger", syncH.RetriggerBuild)
-			r.Post("/builds/{buildId}/cancel", syncH.CancelBuild)
+			r.With(buildH.InProject).Get("/builds/{buildId}", buildH.Get)
+			r.With(buildH.InProject).Post("/builds/{buildId}/retrigger", syncH.RetriggerBuild)
+			r.With(buildH.InProject).Post("/builds/{buildId}/cancel", syncH.CancelBuild)
 			r.Post("/sync", syncH.SyncProject)
 
 			// Providers (admin+)

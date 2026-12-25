@@ -54,6 +54,23 @@ func (h *BuildHandler) List(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// InProject refuses a build that belongs to a different project than the one in the address.
+func (h *BuildHandler) InProject(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.ParseInt(chi.URLParam(r, "buildId"), 10, 64)
+		found, err := h.store.GetBuildByID(r.Context(), id)
+		if err != nil {
+			jsonError(w, "failed to read build", http.StatusInternalServerError)
+			return
+		}
+		if found == nil || found.ProjectID != ProjectIDFromCtx(r.Context()) {
+			jsonError(w, "build not found", http.StatusNotFound)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (h *BuildHandler) Get(w http.ResponseWriter, r *http.Request) {
 	buildID, _ := strconv.ParseInt(chi.URLParam(r, "buildId"), 10, 64)
 	build, err := h.store.GetBuildByID(r.Context(), buildID)

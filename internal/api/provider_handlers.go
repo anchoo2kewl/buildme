@@ -90,7 +90,12 @@ func (h *ProviderHandler) InProject(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		projectID := ProjectIDFromCtx(r.Context())
 		id, _ := strconv.ParseInt(chi.URLParam(r, "providerId"), 10, 64)
-		if found, err := h.store.GetCIProviderByID(r.Context(), id); err != nil || found == nil || found.ProjectID != projectID {
+		found, err := h.store.GetCIProviderByID(r.Context(), id)
+		if err != nil {
+			jsonError(w, "failed to read provider", http.StatusInternalServerError)
+			return
+		}
+		if found == nil || found.ProjectID != projectID {
 			jsonError(w, "provider not found", http.StatusNotFound)
 			return
 		}

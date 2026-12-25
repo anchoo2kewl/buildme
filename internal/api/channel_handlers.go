@@ -63,7 +63,12 @@ func (h *ChannelHandler) InProject(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		projectID := ProjectIDFromCtx(r.Context())
 		id, _ := strconv.ParseInt(chi.URLParam(r, "channelId"), 10, 64)
-		if found, err := h.store.GetNotificationChannelByID(r.Context(), id); err != nil || found == nil || found.ProjectID != projectID {
+		found, err := h.store.GetNotificationChannelByID(r.Context(), id)
+		if err != nil {
+			jsonError(w, "failed to read channel", http.StatusInternalServerError)
+			return
+		}
+		if found == nil || found.ProjectID != projectID {
 			jsonError(w, "channel not found", http.StatusNotFound)
 			return
 		}
